@@ -20,6 +20,13 @@ class InsnSpec:
     total_bits: int
 
 
+@dataclass
+class WordEntry:
+    addr: int
+    word: int
+    comment: str
+
+
 def strip_comment(line: str) -> str:
     # 同时支持 ; 和 # 注释
     return re.split(r"[;#]", line, maxsplit=1)[0].strip()
@@ -61,17 +68,53 @@ def parse_bit_template(tmpl: str, expr_count: int, line_no: int) -> list[FieldSp
     return fields
 
 
-def eval_expr(expr: str, env: dict[str, int], ctx_label: str) -> int:
+def resolve_local_label(
+    token: str,
+    cur_pc: int,
+    local_labels: dict[str, list[int]],
+    ctx_label: str,
+) -> int | None:
+    m = re.fullmatch(r"(\d+)([FfBb])", token)
+    if not m:
+        return None
+
+    num, direction = m.group(1), m.group(2).upper()
+    addrs = local_labels.get(num, [])
+
+    if direction == "F":
+        for addr in addrs:
+            if addr > cur_pc:
+                return addr
+        raise ValueError(f"{ctx_label}: no forward local label '{num}:' after PC={cur_pc}")
+
+    # direction == "B"
+    for addr in reversed(addrs):
+        if addr < cur_pc:
+            return addr
+    raise ValueError(f"{ctx_label}: no backward local label '{num}:' before PC={cur_pc}")
+
+
+def eval_expr(
+    expr: str,
+    env: dict[str, int],
+    ctx_label: str,
+    cur_pc: int = 0,
+    local_labels: dict[str, list[int]] | None = None,
+) -> int:
     cleaned = expr.strip()
 
     def repl(match: re.Match) -> str:
         ident = match.group(0)
+        if local_labels is not None:
+            resolved = resolve_local_label(ident, cur_pc, local_labels, ctx_label)
+            if resolved is not None:
+                return str(resolved)
         if ident in env:
             return str(env[ident])
         raise ValueError(f"{ctx_label}: undefined symbol '{ident}'")
 
     expr_with_vals = re.sub(
-        r"(?<![A-Za-z0-9_@])[A-Za-z_@][A-Za-z0-9_@]*(?![A-Za-z0-9_@])",
+        r"(?<![A-Za-z0-9_@])(?:\d+[FfBb]|[A-Za-z_@][A-Za-z0-9_@]*)(?![A-Za-z0-9_@])",
         repl,
         cleaned,
     )
@@ -156,12 +199,14 @@ def pack_field(val: int, spec: FieldSpec, cur_pc: int, ctx_label: str) -> int:
 
 def assemble_source(
     source_text: str, specs: dict[str, InsnSpec], preset_symbols: dict[str, int]
-) -> list[int]:
+) -> list[WordEntry]:
     symbols: dict[str, int] = dict(preset_symbols)
-    items: list[tuple[int, int, str, list[str]]] = []
+    local_labels: dict[str, list[int]] = {}
+    # (line_no, pc, mnem, args, src_snippet)
+    items: list[tuple[int, int, str, list[str], str]] = []
     pc = 0
 
-    # 第一遍：收集源码中的常量和 Label 地址
+    # 第一遍：收集源码中的常量、普通 Label、数字局部 Label（如 1:）和指令项
     for line_no, raw_line in enumerate(source_text.splitlines(), start=1):
         ctx = f"Source line {line_no}"
         line = strip_comment(raw_line)
@@ -171,16 +216,20 @@ def assemble_source(
         m_const = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)", line)
         if m_const:
             name, rhs = m_const.group(1), m_const.group(2)
-            symbols[name] = eval_expr(rhs, symbols, ctx)
+            symbols[name] = eval_expr(rhs, symbols, ctx, cur_pc=pc, local_labels=local_labels)
             continue
 
         while ":" in line:
             label, rest = line.split(":", 1)
             label = label.strip()
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", label):
+            if re.fullmatch(r"\d+", label):
+                local_labels.setdefault(label, []).append(pc)
+                line = rest.strip()
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", label):
+                symbols[label] = pc
+                line = rest.strip()
+            else:
                 break
-            symbols[label] = pc
-            line = rest.strip()
 
         if not line:
             continue
@@ -197,19 +246,21 @@ def assemble_source(
                 f"{ctx}: {mnem} expects {len(spec.params)} args ({spec.params}), got {len(args)}"
             )
 
-        items.append((line_no, pc, mnem, args))
+        items.append((line_no, pc, mnem, args, line))
         pc += spec.total_bits // 16
 
-    # 第二遍：计算表达式并生成 16-bit 字
-    words: list[int] = []
-    for line_no, cur_pc, mnem, args in items:
+    # 第二遍：计算表达式并生成带注释的 16-bit 字条目
+    entries: list[WordEntry] = []
+    for line_no, cur_pc, mnem, args, src_snippet in items:
         ctx = f"Source line {line_no}"
         spec = specs[mnem]
         local_env = dict(symbols)
         local_env["@"] = cur_pc
 
         for pname, arg in zip(spec.params, args):
-            local_env[pname] = eval_expr(arg, local_env, ctx)
+            local_env[pname] = eval_expr(
+                arg, local_env, ctx, cur_pc=cur_pc, local_labels=local_labels
+            )
 
         expr_iter = iter(spec.exprs)
         acc = 0
@@ -218,31 +269,54 @@ def assemble_source(
                 bits = pack_field(f.value, f, cur_pc, ctx)
             else:
                 expr_str = next(expr_iter)
-                val = eval_expr(expr_str, local_env, ctx)
+                val = eval_expr(expr_str, local_env, ctx, cur_pc=cur_pc, local_labels=local_labels)
                 bits = pack_field(val, f, cur_pc, ctx)
             acc = (acc << f.width) | bits
 
         num_words = spec.total_bits // 16
-        for shift in range((num_words - 1) * 16, -1, -16):
-            words.append((acc >> shift) & 0xFFFF)
+        shifts = list(range((num_words - 1) * 16, -1, -16))
+        for idx, shift in enumerate(shifts):
+            w = (acc >> shift) & 0xFFFF
+            if num_words == 1:
+                tag = ""
+            elif idx == 0:
+                tag = " [hi16]"
+            elif idx == num_words - 1:
+                tag = " [lo16]"
+            else:
+                tag = f" [w{idx}]"
+            entries.append(
+                WordEntry(
+                    addr=cur_pc + idx,
+                    word=w,
+                    comment=f"0x{cur_pc + idx:04X}: {src_snippet}{tag}",
+                )
+            )
 
-    return words
+    return entries
 
 
-def write_output(words: list[int], out_path: Path, fmt: str) -> None:
+def write_output(entries: list[WordEntry], out_path: Path, fmt: str) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "hex":
         # 每行一个 16-bit 十六进制字，方便 Verilog $readmemh 直接读取
-        content = "\n".join(f"{w:04X}" for w in words) + ("\n" if words else "")
+        content = "\n".join(f"{e.word:04X}" for e in entries) + ("\n" if entries else "")
         out_path.write_text(content, encoding="utf-8")
     elif fmt == "bin":
         raw = bytearray()
-        for w in words:
-            raw.extend(((w >> 8) & 0xFF, w & 0xFF))
+        for e in entries:
+            raw.extend(((e.word >> 8) & 0xFF, e.word & 0xFF))
         out_path.write_bytes(raw)
     elif fmt == "dat":
-        # 每行一个 16-bit 字，供目标汇编器的 DAT 伪指令读取
-        content = "\n".join(f"DAT 0x{w:04X}" for w in words) + ("\n" if words else "")
+        # 纯净无注释的 DAT 格式
+        content = "\n".join(f"DAT 0x{e.word:04X}" for e in entries) + ("\n" if entries else "")
+        out_path.write_text(content, encoding="utf-8")
+    elif fmt == "exdat":
+        # 末尾附带地址与源码注释，方便核对机器码
+        content = (
+            "\n".join(f"DAT 0x{e.word:04X}    ; {e.comment}" for e in entries)
+            + ("\n" if entries else "")
+        )
         out_path.write_text(content, encoding="utf-8")
     else:
         raise ValueError(f"Unsupported format: {fmt}")
@@ -254,16 +328,19 @@ def main() -> None:
     parser.add_argument("-i", "--input", required=True, type=Path, help="Path to assembly source")
     parser.add_argument("-o", "--output", required=True, type=Path, help="Path to output file")
     parser.add_argument(
-        "-f", "--format", choices=["hex", "bin", "dat"], default="hex",
-        help="Output format (hex, bin or dat)"
+        "-f",
+        "--format",
+        choices=["hex", "bin", "dat", "exdat"],
+        default="hex",
+        help="Output format (hex, bin, dat or exdat)",
     )
     args = parser.parse_args()
 
     specs, preset_symbols = load_rules(args.rules)
     source_text = args.input.read_text(encoding="utf-8")
-    words = assemble_source(source_text, specs, preset_symbols)
-    write_output(words, args.output, args.format)
-    print(f"Done: {len(words)} words (16-bit) -> {args.output}")
+    entries = assemble_source(source_text, specs, preset_symbols)
+    write_output(entries, args.output, args.format)
+    print(f"Done: {len(entries)} words (16-bit) -> {args.output}")
 
 
 if __name__ == "__main__":
