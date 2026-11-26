@@ -1,7 +1,15 @@
 import argparse
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class SourceLine:
+    text: str
+    path: Path
+    line_no: int
 
 
 @dataclass(frozen=True)
@@ -37,6 +45,63 @@ def split_csv_list(text: str) -> list[str]:
     if not s or s in {"-", "."}:
         return []
     return [item.strip() for item in s.split(",") if item.strip()]
+
+
+INCLUDE_RE = re.compile(r"^\s*(?:\.|%)?include\s+(.*)$", re.IGNORECASE)
+
+
+def resolve_include_path(
+    name: str, current_dir: Path, include_dirs: list[Path], ctx: str
+) -> Path:
+    target = Path(name)
+    if target.is_absolute():
+        candidates = [target]
+    else:
+        candidates = [current_dir / name]
+        candidates.extend(d / name for d in include_dirs)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+
+    searched = ", ".join(str(c) for c in candidates)
+    raise ValueError(f"{ctx}: include file '{name}' not found (searched: {searched})")
+
+
+def expand_includes(
+    path: Path, include_dirs: list[Path], stack: tuple[Path, ...]
+) -> list[SourceLine]:
+    path = path.resolve()
+    if path in stack:
+        chain = " -> ".join(str(p) for p in (*stack, path))
+        raise ValueError(f"Include cycle detected: {chain}")
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Cannot read source file '{path}': {exc}") from exc
+
+    lines: list[SourceLine] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        ctx = f"{path}:{line_no}"
+        code = strip_comment(raw_line)
+        m = INCLUDE_RE.match(code)
+        if m:
+            rest = m.group(1).strip()
+            quoted = re.fullmatch(r'"([^"]+)"|\'([^\']+)\'|(\S+)', rest)
+            if not quoted:
+                raise ValueError(f"{ctx}: malformed include directive: '{raw_line.strip()}'")
+            name = quoted.group(1) or quoted.group(2) or quoted.group(3)
+            inc_path = resolve_include_path(name, path.parent, include_dirs, ctx)
+            lines.extend(expand_includes(inc_path, include_dirs, (*stack, path)))
+        else:
+            lines.append(SourceLine(raw_line, path, line_no))
+
+    return lines
+
+
+def load_source_lines(path: Path, include_dirs: list[Path]) -> list[SourceLine]:
+    return expand_includes(path, include_dirs, ())
 
 
 def parse_bit_template(tmpl: str, expr_count: int, line_no: int) -> list[FieldSpec]:
@@ -89,7 +154,7 @@ def resolve_local_label(
 
     # direction == "B"
     for addr in reversed(addrs):
-        if addr < cur_pc:
+        if addr <= cur_pc:
             return addr
     raise ValueError(f"{ctx_label}: no backward local label '{num}:' before PC={cur_pc}")
 
@@ -198,17 +263,18 @@ def pack_field(val: int, spec: FieldSpec, cur_pc: int, ctx_label: str) -> int:
 
 
 def assemble_source(
-    source_text: str, specs: dict[str, InsnSpec], preset_symbols: dict[str, int]
+    source_lines: list[SourceLine], specs: dict[str, InsnSpec], preset_symbols: dict[str, int]
 ) -> list[WordEntry]:
     symbols: dict[str, int] = dict(preset_symbols)
     local_labels: dict[str, list[int]] = {}
-    # (line_no, pc, mnem, args, src_snippet)
-    items: list[tuple[int, int, str, list[str], str]] = []
+    # (ctx, pc, mnem, args, src_snippet)
+    items: list[tuple[str, int, str, list[str], str]] = []
     pc = 0
 
     # 第一遍：收集源码中的常量、普通 Label、数字局部 Label（如 1:）和指令项
-    for line_no, raw_line in enumerate(source_text.splitlines(), start=1):
-        ctx = f"Source line {line_no}"
+    for source_line in source_lines:
+        raw_line = source_line.text
+        ctx = f"{source_line.path}:{source_line.line_no}"
         line = strip_comment(raw_line)
         if not line:
             continue
@@ -226,6 +292,11 @@ def assemble_source(
                 local_labels.setdefault(label, []).append(pc)
                 line = rest.strip()
             elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", label):
+                if label in symbols:
+                    raise ValueError(
+                        f"{ctx}: duplicate label '{label}' "
+                        f"(already defined as 0x{symbols[label]:04X})"
+                    )
                 symbols[label] = pc
                 line = rest.strip()
             else:
@@ -246,13 +317,12 @@ def assemble_source(
                 f"{ctx}: {mnem} expects {len(spec.params)} args ({spec.params}), got {len(args)}"
             )
 
-        items.append((line_no, pc, mnem, args, line))
+        items.append((ctx, pc, mnem, args, line))
         pc += spec.total_bits // 16
 
     # 第二遍：计算表达式并生成带注释的 16-bit 字条目
     entries: list[WordEntry] = []
-    for line_no, cur_pc, mnem, args, src_snippet in items:
-        ctx = f"Source line {line_no}"
+    for ctx, cur_pc, mnem, args, src_snippet in items:
         spec = specs[mnem]
         local_env = dict(symbols)
         local_env["@"] = cur_pc
@@ -323,7 +393,13 @@ def write_output(entries: list[WordEntry], out_path: Path, fmt: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Simple rule-driven 16-bit word assembler")
+    parser = argparse.ArgumentParser(
+        description="Simple rule-driven 16-bit word assembler",
+        epilog=(
+            'Use INCLUDE "file.asm" (also .include / %include) to merge source files. '
+            "Relative paths are searched from the including file's directory, then -I dirs."
+        ),
+    )
     parser.add_argument("-r", "--rules", required=True, type=Path, help="Path to rules file")
     parser.add_argument("-i", "--input", required=True, type=Path, help="Path to assembly source")
     parser.add_argument("-o", "--output", required=True, type=Path, help="Path to output file")
@@ -334,12 +410,27 @@ def main() -> None:
         default="hex",
         help="Output format (hex, bin, dat or exdat)",
     )
+    parser.add_argument(
+        "-I",
+        "--include-dir",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="DIR",
+        help="Add a directory to the INCLUDE search path (can be repeated)",
+    )
     args = parser.parse_args()
 
-    specs, preset_symbols = load_rules(args.rules)
-    source_text = args.input.read_text(encoding="utf-8")
-    entries = assemble_source(source_text, specs, preset_symbols)
-    write_output(entries, args.output, args.format)
+    include_dirs = [p.resolve() for p in args.include_dir]
+    try:
+        specs, preset_symbols = load_rules(args.rules)
+        source_lines = load_source_lines(args.input, include_dirs)
+        entries = assemble_source(source_lines, specs, preset_symbols)
+        write_output(entries, args.output, args.format)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
     print(f"Done: {len(entries)} words (16-bit) -> {args.output}")
 
 

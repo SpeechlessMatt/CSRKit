@@ -20,7 +20,6 @@ ROR  dr           | 00010001[u4]xxxx       | dr
 SAL  dr           | 00010010[u4]xxxx       | dr
 SAR  dr           | 00010011[u4]xxxx       | dr
 
-; [rel8] 自动计算 target - (@ + 1)，省得每次手写 addr-@-1
 JR   addr         | 01000000[rel8]         | addr
 JRC  addr         | 01000100[rel8]         | addr
 JRNC addr         | 01000101[rel8]         | addr
