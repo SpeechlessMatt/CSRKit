@@ -1,6 +1,7 @@
 import argparse
 import re
 import sys
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,12 +18,16 @@ class DecodedInsn:
     size: int
 
 
+InstructionHandler = Callable[[DecodedInsn], int | None]
+
+
 class CPU:
     def __init__(self, mem: list[int], pc: int, specs: dict[str, disassembler.InsnSpec]):
         self.mem = mem
         self.pc = pc
         self.specs = specs
         self.candidates = sorted(specs.values(), key=lambda s: -s.total_bits)
+        self._handlers: dict[str, InstructionHandler] = {}
 
         self.regs = [0] * 16
         self.c = 0
@@ -30,6 +35,14 @@ class CPU:
         self.v = 0
         self.s = 0
         self.steps = 0
+
+    def register_handler(self, mnemonic: str, handler: InstructionHandler) -> None:
+        self._handlers[mnemonic.upper()] = handler
+
+    def register_handlers(self, handlers: dict[str, InstructionHandler]) -> None:
+        for mnemonic, handler in handlers.items():
+            self.register_handler(mnemonic, handler)
+
 
     @staticmethod
     def _signed(value: int) -> int:
@@ -106,98 +119,13 @@ class CPU:
             desc, _ = disassembler.decode_one(self.mem, pc, self.specs)
             print(f"{self.steps:6d}  0x{pc:04X}  {desc}")
 
-        spec = insn.spec
-        op = insn.operands
-        mnem = spec.mnemonic
-        next_pc = (pc + insn.size) & 0xFFFF
-
-        if mnem == "ADD":
-            self.regs[op[0]] = self._add(self.regs[op[0]], self.regs[op[1]])
-        elif mnem == "ADC":
-            self.regs[op[0]] = self._add(self.regs[op[0]], self.regs[op[1]], self.c)
-        elif mnem == "SUB":
-            self.regs[op[0]] = self._sub(self.regs[op[0]], self.regs[op[1]])
-        elif mnem == "SBB":
-            self.regs[op[0]] = self._sub(self.regs[op[0]], self.regs[op[1]], self.c)
-        elif mnem == "CMP":
-            self._sub(self.regs[op[0]], self.regs[op[1]])
-        elif mnem == "AND":
-            self.regs[op[0]] = self._set_zns(self.regs[op[0]] & self.regs[op[1]], 0, 0)
-        elif mnem == "TEST":
-            self._set_zns(self.regs[op[0]] & self.regs[op[1]], 0, 0)
-        elif mnem == "OR":
-            self.regs[op[0]] = self._set_zns(self.regs[op[0]] | self.regs[op[1]], 0, 0)
-        elif mnem == "XOR":
-            self.regs[op[0]] = self._set_zns(self.regs[op[0]] ^ self.regs[op[1]], 0, 0)
-        elif mnem == "NOT":
-            self.regs[op[0]] = self._set_zns((~self.regs[op[0]]) & 0xFFFF, 0, 0)
-        elif mnem == "MVRR":
-            self.regs[op[0]] = self.regs[op[1]]
-        elif mnem == "MVRD":
-            self.regs[op[0]] = op[1] & 0xFFFF
-        elif mnem == "INC":
-            self.regs[op[0]] = self._add(self.regs[op[0]], 1)
-        elif mnem == "DEC":
-            self.regs[op[0]] = self._sub(self.regs[op[0]], 1)
-        elif mnem == "SHL" or mnem == "SAL":
-            old = self.regs[op[0]]
-            self.regs[op[0]] = self._set_zns((old << 1) & 0xFFFF, (old >> 15) & 1, 0)
-        elif mnem == "SHR":
-            old = self.regs[op[0]]
-            self.regs[op[0]] = self._set_zns(old >> 1, old & 1, 0)
-        elif mnem == "SAR":
-            old = self.regs[op[0]]
-            self.regs[op[0]] = self._set_zns((old >> 1) | (old & 0x8000), old & 1, 0)
-        elif mnem == "ROL":
-            old = self.regs[op[0]]
-            result = ((old << 1) | (old >> 15)) & 0xFFFF
-            self.regs[op[0]] = self._set_zns(result, (old >> 15) & 1, 0)
-        elif mnem == "ROR":
-            old = self.regs[op[0]]
-            result = ((old >> 1) | ((old & 1) << 15)) & 0xFFFF
-            self.regs[op[0]] = self._set_zns(result, old & 1, 0)
-        elif mnem == "JR":
-            next_pc = (pc + 1 + op[0]) & 0xFFFF
-        elif mnem in {"JRC", "JRNC", "JRZ", "JRNZ", "JRS", "JRNS"}:
-            taken = {
-                "JRC": self.c == 1,
-                "JRNC": self.c == 0,
-                "JRZ": self.z == 1,
-                "JRNZ": self.z == 0,
-                "JRS": self.s == 1,
-                "JRNS": self.s == 0,
-            }[mnem]
-            if taken:
-                next_pc = (pc + 1 + op[0]) & 0xFFFF
-        elif mnem == "JMPA":
-            next_pc = op[0] & 0xFFFF
-        elif mnem == "CLC":
-            self.c = 0
-        elif mnem == "STC":
-            self.c = 1
-        elif mnem == "LDRR":
-            self.regs[op[0]] = self.mem[self.regs[op[1]] & 0xFFFF]
-        elif mnem == "STRR":
-            self.mem[self.regs[op[0]] & 0xFFFF] = self.regs[op[1]] & 0xFFFF
-        elif mnem == "LDRD":
-            self.regs[op[0]] = self.mem[op[1] & 0xFFFF]
-        elif mnem == "STRD":
-            self.mem[op[1] & 0xFFFF] = self.regs[op[0]] & 0xFFFF
-        elif mnem == "LDRX":
-            addr = (self.regs[op[1]] + op[2]) & 0xFFFF
-            self.regs[op[0]] = self.mem[addr]
-        elif mnem == "PUSH":
-            sp = (self.regs[15] - 1) & 0xFFFF
-            self.regs[15] = sp
-            self.mem[sp] = self.regs[op[0]] & 0xFFFF
-        elif mnem == "POP":
-            sp = self.regs[15] & 0xFFFF
-            self.regs[op[0]] = self.mem[sp]
-            self.regs[15] = (sp + 1) & 0xFFFF
-        else:
+        mnem = insn.spec.mnemonic
+        handler = self._handlers.get(mnem)
+        if handler is None:
             raise ValueError(f"PC=0x{pc:04X}: no simulator semantics for '{mnem}'")
 
-        self.pc = next_pc
+        next_pc = handler(insn)
+        self.pc = ((pc + insn.size) if next_pc is None else next_pc) & 0xFFFF
         self.steps += 1
 
 
@@ -304,35 +232,245 @@ def print_registers(cpu: CPU) -> None:
         print("  ".join(f"R{i}=0x{cpu.regs[i]:04X}" for i in range(base, base + 4)))
 
 
-class Debugger:
-    def __init__(self, cpu: CPU, program_end: int, max_steps: int, trace: bool):
-        self.cpu = cpu
-        self.program_end = program_end
-        self.max_steps = max_steps
-        self.trace = trace
-        self.breakpoints: set[int] = set()
-        self.ignore_current_breakpoint = False
+class DebuggerError(ValueError):
+    pass
 
-        self.initial_mem = list(cpu.mem)
-        self.initial_regs = list(cpu.regs)
-        self.initial_pc = cpu.pc
-        self.initial_flags = (cpu.c, cpu.z, cpu.v, cpu.s)
+
+class Debugger:
+    """交互式调试器。可直接 import，也可以通过子类追加命令。"""
+
+    def __init__(self, cpu: CPU, program_end: int, max_steps: int = 100000, trace: bool = False):
+        self._cpu = cpu
+        self._program_end = program_end
+        self._max_steps = max_steps
+        self._trace = trace
+        self._breakpoints: set[int] = set()
+        self._ignore_current_breakpoint = False
+
+        self._initial_mem = list(cpu.mem)
+        self._initial_regs = list(cpu.regs)
+        self._initial_pc = cpu.pc
+        self._initial_flags = (cpu.c, cpu.z, cpu.v, cpu.s)
+
+        self._commands = self._build_commands()
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _reg_index(reg: int | str) -> int:
+        if isinstance(reg, int):
+            if not 0 <= reg <= 15:
+                raise ValueError(f"register index out of range: {reg}")
+            return reg
+        return parse_reg_index(reg)
+
+    @staticmethod
+    def _check_addr(addr: int) -> None:
+        if not 0 <= addr < MEM_SIZE:
+            raise ValueError(f"memory address out of range: 0x{addr:X}")
+
+    def get_pc(self) -> int:
+        return self._cpu.pc
+
+    def set_pc(self, value: int) -> None:
+        self._cpu.pc = value & 0xFFFF
+        self._ignore_current_breakpoint = False
+
+    def get_reg(self, reg: int | str) -> int:
+        return self._cpu.regs[self._reg_index(reg)]
+
+    def set_reg(self, reg: int | str, value: int) -> None:
+        self._cpu.regs[self._reg_index(reg)] = value & 0xFFFF
+
+    def get_mem(self, addr: int) -> int:
+        self._check_addr(addr)
+        return self._cpu.mem[addr]
+
+    def set_mem(self, addr: int, value: int) -> None:
+        self._check_addr(addr)
+        self._cpu.mem[addr] = value & 0xFFFF
+
+    def read_mem(self, addr: int, count: int) -> list[int]:
+        if count < 0:
+            raise ValueError("memory read count must be >= 0")
+        self._check_addr(addr)
+        if addr + count > MEM_SIZE:
+            raise ValueError("memory read goes past 0xFFFF")
+        return list(self._cpu.mem[addr : addr + count])
+
+    def write_mem(self, addr: int, values: Iterable[int]) -> None:
+        words = list(values)
+        self._check_addr(addr)
+        if addr + len(words) > MEM_SIZE:
+            raise ValueError("memory write goes past 0xFFFF")
+        for offset, value in enumerate(words):
+            self.set_mem(addr + offset, value)
+
+    def get_flags(self) -> dict[str, int]:
+        return {"C": self._cpu.c, "Z": self._cpu.z, "V": self._cpu.v, "S": self._cpu.s}
+
+    def set_flag(self, name: str, value: int) -> None:
+        key = name.strip().upper()
+        if key not in {"C", "Z", "V", "S"}:
+            raise ValueError(f"unknown flag '{name}'")
+        setattr(self._cpu, key.lower(), value & 1)
+
+    def get_breakpoints(self) -> tuple[int, ...]:
+        return tuple(sorted(self._breakpoints))
+
+    def add_breakpoint(self, addr: int) -> None:
+        self._check_addr(addr)
+        self._breakpoints.add(addr)
+
+    def remove_breakpoint(self, addr: int) -> None:
+        self._breakpoints.discard(addr)
+
+    def clear_breakpoints(self) -> None:
+        self._breakpoints.clear()
+
+    def set_trace(self, enabled: bool) -> None:
+        self._trace = bool(enabled)
+
+    def step(self, count: int = 1) -> int:
+        if count <= 0:
+            raise ValueError("step count must be positive")
+        self._ignore_current_breakpoint = False
+        executed = 0
+        for _ in range(count):
+            if self._cpu.pc >= self._program_end:
+                break
+            self._cpu.step(trace=self._trace)
+            executed += 1
+        return executed
+
+    def continue_execution(self) -> str:
+        executed = 0
+        # 从断点处继续时，先执行当前这条，避免原地卡住
+        skip_current = self._ignore_current_breakpoint and self._cpu.pc in self._breakpoints
+        self._ignore_current_breakpoint = False
+
+        while True:
+            if self._cpu.pc >= self._program_end:
+                return "pc left program"
+            if not skip_current and self._cpu.pc in self._breakpoints:
+                self._ignore_current_breakpoint = True
+                return f"breakpoint at 0x{self._cpu.pc:04X}"
+            skip_current = False
+            if executed >= self._max_steps:
+                return f"continue limit reached ({self._max_steps} instructions)"
+            self._cpu.step(trace=self._trace)
+            executed += 1
+
+    def reset(self) -> None:
+        self._cpu.mem[:] = self._initial_mem
+        self._cpu.regs[:] = self._initial_regs
+        self._cpu.pc = self._initial_pc
+        self._cpu.c, self._cpu.z, self._cpu.v, self._cpu.s = self._initial_flags
+        self._cpu.steps = 0
+        self._ignore_current_breakpoint = False
 
     def restart(self) -> None:
-        self.cpu.mem[:] = self.initial_mem
-        self.cpu.regs[:] = self.initial_regs
-        self.cpu.pc = self.initial_pc
-        self.cpu.c, self.cpu.z, self.cpu.v, self.cpu.s = self.initial_flags
-        self.cpu.steps = 0
-        self.ignore_current_breakpoint = False
+        self.reset()
 
+    def disassemble(self, addr: int, count: int) -> list[str]:
+        if count <= 0:
+            raise ValueError("disassemble count must be positive")
+        lines: list[str] = []
+        pc = addr
+        for _ in range(count):
+            if not 0 <= pc < MEM_SIZE:
+                break
+            lines.append(format_instruction_line(self._cpu, pc))
+            insn = self._cpu.decode(pc)
+            pc += insn.size if insn is not None else 1
+        return lines
+
+    def register_command(
+        self, names: str | Iterable[str], handler: Callable[[str], bool | None]
+    ) -> None:
+        """注册一个或多个命令名到处理函数。子类可以在 __init__ 里调用。"""
+        if isinstance(names, str):
+            names = [names]
+        for name in names:
+            self._commands[name.lower()] = handler
+
+    def execute(self, line: str) -> bool:
+        """执行一行调试器命令；返回 False 表示请求退出。"""
+        line = line.strip()
+        if not line:
+            return True
+
+        parts = line.split(None, 1)
+        cmd = parts[0].lower()
+        rest = parts[1] if len(parts) > 1 else ""
+
+        # 兼容 GDB 风格的 x/8、d/4 写法
+        if "/" in cmd:
+            base, suffix = cmd.split("/", 1)
+            if base in self._commands:
+                cmd = base
+                rest = f"/{suffix}" + (f" {rest}" if rest else "")
+
+        handler = self._commands.get(cmd)
+        if handler is None:
+            raise DebuggerError(f"unknown command '{cmd}'. Type 'help'.")
+        return handler(rest) is not False
+
+    # ------------------------------------------------------------------
+    # Display helpers
+    # ------------------------------------------------------------------
     def print_current(self) -> None:
-        if self.cpu.pc >= self.program_end:
-            print(f"PC=0x{self.cpu.pc:04X} is outside the program (halted).")
+        if self._cpu.pc >= self._program_end:
+            print(f"PC=0x{self._cpu.pc:04X} is outside the program (halted).")
         else:
-            print(format_instruction_line(self.cpu, self.cpu.pc))
+            print(format_instruction_line(self._cpu, self._cpu.pc))
 
-    def do_help(self) -> None:
+    def _build_commands(self) -> dict[str, Callable[[str], bool | None]]:
+        return {
+            "q": self._cmd_quit,
+            "quit": self._cmd_quit,
+            "exit": self._cmd_quit,
+            "h": self._cmd_help,
+            "help": self._cmd_help,
+            "?": self._cmd_help,
+            "s": self._cmd_step,
+            "si": self._cmd_step,
+            "step": self._cmd_step,
+            "n": self._cmd_step,
+            "next": self._cmd_step,
+            "c": self._cmd_continue,
+            "cont": self._cmd_continue,
+            "continue": self._cmd_continue,
+            "b": self._cmd_break,
+            "break": self._cmd_break,
+            "delete": self._cmd_delete,
+            "del": self._cmd_delete,
+            "r": self._cmd_regs,
+            "regs": self._cmd_regs,
+            "info": self._cmd_info,
+            "x": self._cmd_x,
+            "examine": self._cmd_x,
+            "d": self._cmd_disassemble,
+            "dis": self._cmd_disassemble,
+            "disasm": self._cmd_disassemble,
+            "disassemble": self._cmd_disassemble,
+            "p": self._cmd_print,
+            "print": self._cmd_print,
+            "set": self._cmd_set,
+            "run": self._cmd_run,
+            "restart": self._cmd_restart,
+            "reset": self._cmd_restart,
+            "trace": self._cmd_trace,
+        }
+
+    # ------------------------------------------------------------------
+    # Command handlers
+    # ------------------------------------------------------------------
+    def _cmd_quit(self, rest: str) -> bool:
+        return False
+
+    def _cmd_help(self, rest: str) -> None:
         print(
             "Commands:\n"
             "  s, step [N]          单步执行 N 条指令（默认 1）\n"
@@ -353,83 +491,66 @@ class Debugger:
             "  q, quit              退出"
         )
 
-    def do_step(self, rest: str) -> None:
+    def _cmd_step(self, rest: str) -> None:
         count = parse_int(rest) if rest.strip() else 1
-        if count <= 0:
-            raise ValueError("step count must be positive")
-
-        self.ignore_current_breakpoint = False
-        for _ in range(count):
-            if self.cpu.pc >= self.program_end:
-                break
-            self.cpu.step(trace=self.trace)
-
-        print(status_line(self.cpu))
+        self.step(count)
+        print(status_line(self._cpu))
         self.print_current()
 
-    def do_continue(self) -> None:
-        executed = 0
-        # 从断点处继续时，先执行当前这条，避免原地卡住
-        skip_current = self.ignore_current_breakpoint and self.cpu.pc in self.breakpoints
-        self.ignore_current_breakpoint = False
-        reason: str
-
-        while True:
-            if self.cpu.pc >= self.program_end:
-                reason = "pc left program"
-                break
-            if not skip_current and self.cpu.pc in self.breakpoints:
-                self.ignore_current_breakpoint = True
-                reason = f"breakpoint at 0x{self.cpu.pc:04X}"
-                break
-            skip_current = False
-            if executed >= self.max_steps:
-                reason = f"continue limit reached ({self.max_steps} instructions)"
-                break
-            self.cpu.step(trace=self.trace)
-            executed += 1
-
-        print(status_line(self.cpu, reason))
+    def _cmd_continue(self, rest: str) -> None:
+        reason = self.continue_execution()
+        print(status_line(self._cpu, reason))
         self.print_current()
 
-    def do_break(self, rest: str) -> None:
+    def _cmd_break(self, rest: str) -> None:
         tokens = rest.split()
         if not tokens:
-            if not self.breakpoints:
+            breakpoints = self.get_breakpoints()
+            if not breakpoints:
                 print("no breakpoints")
             else:
-                print("breakpoints: " + " ".join(f"0x{a:04X}" for a in sorted(self.breakpoints)))
+                print("breakpoints: " + " ".join(f"0x{a:04X}" for a in breakpoints))
             return
 
         for token in tokens:
             addr = parse_int(token)
-            if not 0 <= addr < MEM_SIZE:
-                raise ValueError(f"breakpoint address out of range: {token}")
-            self.breakpoints.add(addr)
+            self.add_breakpoint(addr)
             print(f"breakpoint set at 0x{addr:04X}")
 
-    def do_delete(self, rest: str) -> None:
+    def _cmd_delete(self, rest: str) -> None:
         tokens = rest.split()
         if not tokens or tokens == ["*"]:
-            self.breakpoints.clear()
+            self.clear_breakpoints()
             print("all breakpoints deleted")
             return
 
         for token in tokens:
             addr = parse_int(token)
-            if addr in self.breakpoints:
-                self.breakpoints.remove(addr)
+            if addr in self.get_breakpoints():
+                self.remove_breakpoint(addr)
                 print(f"breakpoint deleted at 0x{addr:04X}")
             else:
                 print(f"no breakpoint at 0x{addr:04X}")
 
-    def do_x(self, rest: str) -> None:
+    def _cmd_regs(self, rest: str) -> None:
+        print_registers(self._cpu)
+
+    def _cmd_info(self, rest: str) -> None:
+        sub = rest.strip().lower()
+        if sub in {"r", "reg", "regs", "register", "registers"}:
+            print_registers(self._cpu)
+        elif sub in {"b", "break", "breakpoints"}:
+            self._cmd_break("")
+        else:
+            raise DebuggerError("usage: info registers / info breakpoints")
+
+    def _cmd_x(self, rest: str) -> None:
         tokens = rest.split()
         count = 8
         if tokens and tokens[0].startswith("/"):
             count = parse_int(tokens.pop(0)[1:])
         if not tokens:
-            addr = self.cpu.pc
+            addr = self._cpu.pc
         elif len(tokens) == 1:
             addr = parse_int(tokens[0])
         else:
@@ -438,13 +559,17 @@ class Debugger:
 
         if count <= 0:
             raise ValueError("memory dump count must be positive")
-        if not 0 <= addr < MEM_SIZE:
-            raise ValueError("memory address out of range")
-        dump_memory(self.cpu.mem, addr, min(addr + count, MEM_SIZE))
+        self._check_addr(addr)
+        count = min(count, MEM_SIZE - addr)
+        values = self.read_mem(addr, count)
+        for offset in range(0, len(values), 8):
+            base = addr + offset
+            chunk = " ".join(f"{value:04X}" for value in values[offset : offset + 8])
+            print(f"0x{base:04X}: {chunk}")
 
-    def do_disassemble(self, rest: str) -> None:
+    def _cmd_disassemble(self, rest: str) -> None:
         tokens = rest.split()
-        addr = self.cpu.pc
+        addr = self._cpu.pc
         count = 8
         if tokens and tokens[0].startswith("/"):
             count = parse_int(tokens.pop(0)[1:])
@@ -453,42 +578,32 @@ class Debugger:
         if len(tokens) > 1:
             count = parse_int(tokens[1])
 
-        if count <= 0:
-            raise ValueError("disassemble count must be positive")
+        for line in self.disassemble(addr, count):
+            print(line)
 
-        pc = addr
-        for _ in range(count):
-            if not 0 <= pc < MEM_SIZE:
-                break
-            print(format_instruction_line(self.cpu, pc))
-            insn = self.cpu.decode(pc)
-            pc += insn.size if insn is not None else 1
-
-    def do_print(self, rest: str) -> None:
+    def _cmd_print(self, rest: str) -> None:
         token = rest.strip()
         if not token:
             raise ValueError("usage: print REG / print PC / print mem[ADDR]")
 
         upper = token.upper()
         if upper == "PC":
-            print(f"PC=0x{self.cpu.pc:04X}")
+            print(f"PC=0x{self.get_pc():04X}")
             return
         if upper in {"C", "Z", "V", "S"}:
-            print(f"{upper}={getattr(self.cpu, upper.lower())}")
+            print(f"{upper}={self.get_flags()[upper]}")
             return
 
         m = re.fullmatch(r"mem\[([^\]]+)\]", token, re.IGNORECASE)
         if m:
             addr = parse_int(m.group(1))
-            if not 0 <= addr < MEM_SIZE:
-                raise ValueError("memory address out of range")
-            print(f"mem[0x{addr:04X}]=0x{self.cpu.mem[addr]:04X}")
+            print(f"mem[0x{addr:04X}]=0x{self.get_mem(addr):04X}")
             return
 
-        index = parse_reg_index(token)
-        print(f"R{index}=0x{self.cpu.regs[index]:04X}")
+        index = self._reg_index(token)
+        print(f"R{index}=0x{self.get_reg(index):04X}")
 
-    def do_set(self, rest: str) -> None:
+    def _cmd_set(self, rest: str) -> None:
         text = rest.strip()
         if not text:
             raise ValueError("usage: set REG=VALUE / set mem[ADDR]=VALUE / set PC=ADDR")
@@ -507,32 +622,46 @@ class Debugger:
         if m:
             addr = parse_int(m.group(1))
             value = parse_int(rhs) & 0xFFFF
-            if not 0 <= addr < MEM_SIZE:
-                raise ValueError("memory address out of range")
-            self.cpu.mem[addr] = value
+            self.set_mem(addr, value)
             print(f"mem[0x{addr:04X}] = 0x{value:04X}")
             return
 
         upper = lhs.upper()
         if upper == "PC":
-            self.cpu.pc = parse_int(rhs) & 0xFFFF
-            self.ignore_current_breakpoint = False
-            print(f"PC = 0x{self.cpu.pc:04X}")
+            self.set_pc(parse_int(rhs))
+            print(f"PC = 0x{self.get_pc():04X}")
             return
         if upper in {"C", "Z", "V", "S"}:
             value = parse_int(rhs) & 1
-            setattr(self.cpu, upper.lower(), value)
+            self.set_flag(upper, value)
             print(f"{upper} = {value}")
             return
 
-        index = parse_reg_index(lhs)
+        index = self._reg_index(lhs)
         value = parse_int(rhs) & 0xFFFF
-        self.cpu.regs[index] = value
+        self.set_reg(index, value)
         print(f"R{index} = 0x{value:04X}")
 
-    def loop(self) -> None:
+    def _cmd_run(self, rest: str) -> None:
+        self.reset()
+        print(f"restarted at PC=0x{self.get_pc():04X}")
+        self._cmd_continue("")
+
+    def _cmd_restart(self, rest: str) -> None:
+        self.reset()
+        print(f"restarted at PC=0x{self.get_pc():04X}")
+        self.print_current()
+
+    def _cmd_trace(self, rest: str) -> None:
+        self.set_trace(not self._trace)
+        print(f"trace {'on' if self._trace else 'off'}")
+
+    # ------------------------------------------------------------------
+    # REPL
+    # ------------------------------------------------------------------
+    def repl(self) -> None:
         print("Simple debugger. Type 'help' for commands.")
-        print(status_line(self.cpu))
+        print(status_line(self._cpu))
         self.print_current()
 
         while True:
@@ -545,70 +674,15 @@ class Debugger:
                 print("\ninterrupted")
                 continue
 
-            if not line:
-                continue
-            parts = line.split(None, 1)
-            cmd = parts[0].lower()
-            rest = parts[1] if len(parts) > 1 else ""
-
-            # 兼容 GDB 风格的 x/8、d/4 写法
-            if "/" in cmd:
-                base, suffix = cmd.split("/", 1)
-                if base in {"x", "examine", "d", "dis", "disasm", "disassemble"}:
-                    cmd = base
-                    rest = f"/{suffix}" + (f" {rest}" if rest else "")
-
             try:
-                if cmd in {"q", "quit", "exit"}:
+                if not self.execute(line):
                     break
-                if cmd in {"h", "help", "?"}:
-                    self.do_help()
-                elif cmd in {"s", "si", "step", "n", "next"}:
-                    self.do_step(rest)
-                elif cmd in {"c", "cont", "continue"}:
-                    self.do_continue()
-                elif cmd in {"b", "break"}:
-                    self.do_break(rest)
-                elif cmd in {"delete", "del"}:
-                    self.do_delete(rest)
-                elif cmd in {"r", "regs"}:
-                    print_registers(self.cpu)
-                elif cmd == "info":
-                    sub = rest.strip().lower()
-                    if sub in {"r", "reg", "regs", "register", "registers"}:
-                        print_registers(self.cpu)
-                    elif sub in {"b", "break", "breakpoints"}:
-                        self.do_break("")
-                    else:
-                        raise ValueError("usage: info registers / info breakpoints")
-                elif cmd in {"x", "examine"}:
-                    self.do_x(rest)
-                elif cmd in {"d", "dis", "disasm", "disassemble"}:
-                    self.do_disassemble(rest)
-                elif cmd in {"p", "print"}:
-                    self.do_print(rest)
-                elif cmd == "set":
-                    self.do_set(rest)
-                elif cmd == "run":
-                    self.restart()
-                    print(f"restarted at PC=0x{self.cpu.pc:04X}")
-                    self.do_continue()
-                elif cmd in {"restart", "reset"}:
-                    self.restart()
-                    print(f"restarted at PC=0x{self.cpu.pc:04X}")
-                    self.print_current()
-                elif cmd == "trace":
-                    self.trace = not self.trace
-                    print(f"trace {'on' if self.trace else 'off'}")
-                else:
-                    print(f"unknown command '{cmd}'. Type 'help'.")
             except (ValueError, IndexError) as exc:
                 print(f"error: {exc}")
             except KeyboardInterrupt:
                 print("\ninterrupted")
-                print(status_line(self.cpu))
+                print(status_line(self._cpu))
                 self.print_current()
-
 
 def run_program(cpu: CPU, program_end: int, max_steps: int, trace: bool) -> str:
     reason = "pc left program"
@@ -621,7 +695,12 @@ def run_program(cpu: CPU, program_end: int, max_steps: int, trace: bool) -> str:
     return reason
 
 
-def main() -> None:
+def main(cpu_class: type[CPU] | None = None) -> None:
+    if cpu_class is None:
+        from example_sim import ExampleCPU
+
+        cpu_class = ExampleCPU
+
     parser = argparse.ArgumentParser(
         description="Simple simulator for the rule-driven 16-bit CPU",
         epilog=(
@@ -672,7 +751,7 @@ def main() -> None:
     include_dirs = [p.resolve() for p in args.include_dir]
     try:
         mem, start_pc, program_end, specs = load_program(args, include_dirs)
-        cpu = CPU(mem, start_pc, specs)
+        cpu = cpu_class(mem, start_pc, specs)
 
         for item in args.set:
             name, value = parse_assignment(item, "REG")
@@ -686,7 +765,7 @@ def main() -> None:
             cpu.mem[addr] = value & 0xFFFF
 
         if args.debug:
-            Debugger(cpu, program_end, args.max_steps, args.trace).loop()
+            Debugger(cpu, program_end, args.max_steps, args.trace).repl()
         else:
             reason = run_program(cpu, program_end, args.max_steps, args.trace)
             print(status_line(cpu, reason))

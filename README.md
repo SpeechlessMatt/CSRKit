@@ -15,7 +15,8 @@ CSR 软件把编辑、编译、下载、调试绑在一起：闭源、文档不�
 | --- | --- |
 | `asm.py` | 规则驱动的 16-bit 汇编器 |
 | `disasm.py` | 规则驱动的反汇编器 |
-| `sim.py` | 指令级模拟器 + 交互式调试器 |
+| `sim.py` | 通用模拟器核心 + 交互式调试器 |
+| `example_sim.py` | 示例 ISA 的指令执行语义 |
 | `csr/` | 给 CSR 软件用的规则适配文件 |
 | `examples/` | 规则文件和示例程序 |
 
@@ -44,13 +45,13 @@ halt:
 汇编成目标汇编器可以吃的 DAT：
 
 ```bash
-python3 asm.py -r examples/rules.txt -i demo.asm -o demo.dat -f dat
+python3 asm.py -r examples/rules/rules.txt -i demo.asm -o demo.dat -f dat
 ```
 
 直接模拟运行：
 
 ```bash
-python3 sim.py -r examples/rules.txt -i demo.asm -n 100
+python3 sim.py -r examples/rules/rules.txt -i demo.asm -n 100
 ```
 
 结果里 `R0 = 0x000F`，也就是 `5 + 4 + 3 + 2 + 1`。
@@ -58,13 +59,13 @@ python3 sim.py -r examples/rules.txt -i demo.asm -n 100
 想边跑边看：
 
 ```bash
-python3 sim.py -r examples/rules.txt -i examples/LFSR.asm -s R0=1 -s R1=10 -d
+python3 sim.py -r examples/rules/rules.txt -i examples/guess_number/lfsr.asm -s R0=1 -s R1=10 -d
 ```
 
 ## 汇编器 `asm.py`
 
 ```bash
-python3 asm.py -r examples/rules.txt -i input.asm -o output.hex -f hex
+python3 asm.py -r examples/rules/rules.txt -i input.asm -o output.hex -f hex
 ```
 
 支持的输出格式：
@@ -101,7 +102,7 @@ INCLUDE "lib/io.asm"
 - 所有文件共用一个命名空间，重复普通标号会直接报错。
 
 ```bash
-python3 asm.py -r examples/rules.txt -i src/main.asm -o out.hex -I lib -I vendor
+python3 asm.py -r examples/rules/rules.txt -i src/main.asm -o out.hex -I lib -I vendor
 ```
 
 ### 标号和表达式
@@ -147,13 +148,13 @@ STRD rs,addr      | 100001010000[u4][u16]  | rs,addr
 - 注释用 `;` 或 `#`；
 - 文件里也可以写 `R0 = 0`、`SP = 15` 这种预置常量。
 
-`examples/rules.txt` 是当前使用的规则，`examples/rules_help.txt` 是带指令语义注释的可读版本。
+`examples/rules/rules.txt` 是当前使用的规则，`examples/rules/rules_help.txt` 是带指令语义注释的可读版本。
 
 ## 反汇编器 `disasm.py`
 
 ```bash
-python3 disasm.py -r examples/rules.txt -i output.hex
-python3 disasm.py -r examples/rules.txt -i output.dat -o listing.txt
+python3 disasm.py -r examples/rules/rules.txt -i output.hex
+python3 disasm.py -r examples/rules/rules.txt -i output.dat -o listing.txt
 ```
 
 输入支持 `hex`、`bin`、`dat`、`exdat`，默认按扩展名自动判断，也可以用 `-f` 指定。
@@ -166,15 +167,18 @@ python3 disasm.py -r examples/rules.txt -i output.dat -o listing.txt
 0x0008  [0402     ]  XOR    dr=0x0(0), sr=0x2(2)
 ```
 
-## 模拟器和调试器 `sim.py`
+## 模拟器和调试器
 
-`sim.py` 可以直接读 `.asm`（会自动汇编，支持 `INCLUDE`），也可以读已经生成的 `hex` / `bin` / `dat` / `exdat`。
+`sim.py` 是通用模拟器核心和调试器，负责内存/寄存器状态、规则解码和交互命令；`example_sim.py` 提供当前 ISA 的具体指令语义。两个都可以作为入口：
 
 ```bash
-python3 sim.py -r examples/rules.txt -i program.asm
-python3 sim.py -r examples/rules.txt -i program.hex -s R0=1 -s SP=0xF000
-python3 sim.py -r examples/rules.txt -i program.asm --mem 0x100=0x1234
+python3 sim.py -r examples/rules/rules.txt -i program.asm
+python3 example_sim.py -r examples/rules/rules.txt -i program.asm
+python3 sim.py -r examples/rules/rules.txt -i program.hex -s R0=1 -s SP=0xF000
+python3 sim.py -r examples/rules/rules.txt -i program.asm --mem 0x100=0x1234
 ```
+
+也可以直接读已经生成的 `hex` / `bin` / `dat` / `exdat`。`sim.py` 默认使用 `example_sim.ExampleCPU`，所以平时继续用 `python3 sim.py ...` 就可以。
 
 常用参数：
 
@@ -190,7 +194,7 @@ python3 sim.py -r examples/rules.txt -i program.asm --mem 0x100=0x1234
 ### 调试器
 
 ```bash
-python3 sim.py -r examples/rules.txt -i examples/LFSR.asm -s R0=1 -s R1=10 -d
+python3 sim.py -r examples/rules/rules.txt -i examples/guess_number/lfsr.asm -s R0=1 -s R1=10 -d
 ```
 
 进入后大概是这样：
@@ -223,6 +227,47 @@ PC=0x0000  steps=0  C=0 Z=0 V=0 S=0
 | `trace` | 开关逐条跟踪 |
 | `q`, `quit` | 退出 |
 
+### 作为库使用
+
+`Debugger` 也可以直接 import：
+
+```python
+from sim import Debugger
+
+# cpu 是 sim.CPU 或 example_sim.ExampleCPU 的实例
+dbg = Debugger(cpu, program_end=0x1000)
+dbg.set_reg("R0", 1)
+dbg.set_mem(0x100, 0x1234)
+dbg.execute("s")
+print(dbg.get_pc(), dbg.get_reg("R0"))
+```
+
+寄存器和内存通过 `get_reg` / `set_reg` / `get_mem` / `set_mem` / `read_mem` / `write_mem` 操作，断点用 `add_breakpoint` / `remove_breakpoint`。
+
+## 扩展指令集
+
+`sim.py` 不包含具体指令语义，只保留通用 CPU 状态、解码和调试器。`example_sim.py` 里的 `ExampleCPU` 按助记符注册处理函数：
+
+```python
+class MyCPU(sim.CPU):
+    def __init__(self, mem, pc, specs):
+        super().__init__(mem, pc, specs)
+        self.register_handlers({
+            "ADD": self._op_add,
+            "JR": self._op_jr,
+            ...
+        })
+```
+
+新增一条指令时：
+
+1. 在规则文件里增加编码规则；
+2. 在 CPU 子类的 `_build_handlers()` 里注册处理函数；
+3. 需要更新标志位时，复用 `_add` / `_sub` / `_set_zns`；
+4. 用模拟器跑一个最小 `.asm` 验证。
+
+规则解析和指令解码暂时不做成单独插件接口，直接复用 `disasm.load_specs()` 和 `CPU.decode()`。
+
 ## 回到 CSR 软件
 
 如果最终还是要用 CSR 软件编译/下载，可以把 `csr/csr_rules.txt` 导入它的规则列表。这个文件是 CSR 规则格式的适配版本，主要补充了：
@@ -232,7 +277,7 @@ DAT  data  "[u16]",data
 DATA data  "[u16][u16]",data
 ```
 
-这样 CSR 就能接受 `asm.py -f dat` / `-f exdat` 生成的 `DAT 0xXXXX` 行。CSR 对规则格式的限制比较多，所以这份规则单独维护，不和 `examples/rules.txt` 混用。
+这样 CSR 就能接受 `asm.py -f dat` / `-f exdat` 生成的 `DAT 0xXXXX` 行。CSR 对规则格式的限制比较多，所以这份规则单独维护，不和 `examples/rules/rules.txt` 混用。
 
 典型流程：
 
@@ -247,17 +292,23 @@ DATA data  "[u16][u16]",data
 ├── asm.py
 ├── disasm.py
 ├── sim.py
+├── example_sim.py
 ├── README.md
 ├── csr/
 │   └── csr_rules.txt
 └── examples/
-    ├── rules.txt
-    ├── rules_help.txt
-    ├── test.asm
-    ├── czCode1.asm
-    ├── czCode2.asm
-    ├── czCode3.asm
-    └── LFSR.asm
+    ├── cz_code/
+    │   ├── czCode1.asm
+    │   ├── czCode2.asm
+    │   └── czCode3.asm
+    ├── guess_number/
+    │   ├── main.asm
+    │   └── lfsr.asm
+    ├── rules/
+    │   ├── rules.txt
+    │   └── rules_help.txt
+    └── test/
+        └── test.asm
 ```
 
 ## 已知限制
@@ -265,7 +316,7 @@ DATA data  "[u16][u16]",data
 这个项目本质上还是个玩具，够用，但不打算假装自己是完整工具链：
 
 - 没有真正的目标文件和链接器；`INCLUDE` 只是文本合并，所有文件共用一个命名空间；
-- 模拟器的指令语义是手写的，新增指令除了改规则文件，还要在 `sim.py` 里补执行逻辑；
+- 模拟器的通用部分在 `sim.py`，具体指令语义在 `example_sim.py`；新增指令除了改规则文件，还要补对应的 handler；
 - 不模拟周期数、中断、外设和真实硬件时序；
 - `dat` / `exdat` 只认本项目自己生成的格式，不是通用 DAT 语法解析器；
 - 调试器断点目前只支持地址，不支持 `b label` 这种标号断点；
@@ -277,8 +328,8 @@ DATA data  "[u16][u16]",data
 
 如果只是新增指令，最好一起带上：
 
-1. `rules.txt` 里新增的规则行；
-2. 指令语义说明（尤其标志位）；
+1. 规则文件里新增的规则行；
+2. `example_sim.py` 里对应的执行语义（尤其标志位）；
 3. 一个最小的 `.asm` 测试用例。
 
 这样最方便核对编码、反汇编和模拟结果是否一致。
