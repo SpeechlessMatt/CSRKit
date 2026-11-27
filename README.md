@@ -68,6 +68,12 @@ python3 sim.py -r examples/rules/rules.txt -i examples/guess_number/lfsr.asm -s 
 python3 asm.py -r examples/rules/rules.txt -i input.asm -o output.hex -f hex
 ```
 
+`-f` 现在也可以省略：不写时会按输出文件后缀自动判断 `.hex` / `.bin` / `.dat` / `.exdat`，不认识的扩展名回退到 `hex`。
+
+```bash
+python3 asm.py -r examples/rules/rules.txt -i input.asm -o output.bin
+```
+
 支持的输出格式：
 
 | 格式 | 内容 |
@@ -75,7 +81,7 @@ python3 asm.py -r examples/rules/rules.txt -i input.asm -o output.hex -f hex
 | `hex` | 每行一个 4 位十六进制字，方便 Verilog `$readmemh` |
 | `bin` | 每字 2 字节，大端 |
 | `dat` | 每行 `DAT 0xXXXX`，给另一个汇编器当前缀用 |
-| `exdat` | 和 `dat` 一样，但每行末尾带地址和源码注释 |
+| `exdat` | 默认同 `dat`；规则标记 `native` 的指令输出原生指令，其余仍输出 `DAT`，并带地址和源码注释 |
 
 `exdat` 大概长这样：
 
@@ -118,17 +124,24 @@ python3 asm.py -r examples/rules/rules.txt -i src/main.asm -o out.hex -I lib -I 
 规则文件是整个工具的核心。格式：
 
 ```text
-助记符 参数列表 | 位模板 | 表达式列表
+助记符 参数列表 | 位模板 | 表达式列表 [| native]
 ```
 
-例如：
+第 4 段是可选的：`native` / `true` 表示这条指令在 `exdat` 里输出原生助记符，`dat` / `false` 或不写表示仍然输出 `DAT`。例如：
 
 ```asm
 ADD  dr,sr        | 00000000[u4][u4]       | dr,sr
-JR   addr         | 01000000[rel8]         | addr
-MVRD dr,data      | 10000001[u4]xxxx[u16]  | dr,data
-STRD rs,addr      | 100001010000[u4][u16]  | rs,addr
+MVRD dr,data      | 10000001[u4]xxxx[u16]  | dr,data | native
 ```
+
+`exdat` 里的原生指令使用**解析后的数字操作数**，这样不依赖源码里的标号：
+
+```asm
+MVRD 2, 0x0010    ; 0x0000: MVRD R0, 0x0010
+DAT 0x0202        ; 0x0002: AND R0, R2
+```
+
+注意：带原生指令的 `exdat` 是给目标汇编器用的；本项目的 `disasm.py` / `sim.py` 读取 `exdat` 时只支持纯 `DAT` 行，遇到原生指令行会报错。想模拟或反汇编，请直接用 `.asm` 或 `dat` / `hex` / `bin`。
 
 位模板里的写法：
 
@@ -319,6 +332,7 @@ DATA data  "[u16][u16]",data
 - 模拟器的通用部分在 `sim.py`，具体指令语义在 `example_sim.py`；新增指令除了改规则文件，还要补对应的 handler；
 - 不模拟周期数、中断、外设和真实硬件时序；
 - `dat` / `exdat` 只认本项目自己生成的格式，不是通用 DAT 语法解析器；
+- 带原生指令的 `exdat` 只适合交给目标汇编器，`disasm.py` / `sim.py` 读取时仍要求纯 `DAT` 行；
 - 调试器断点目前只支持地址，不支持 `b label` 这种标号断点；
 - 它是“编译层”的替代品，不负责下载和烧录。
 

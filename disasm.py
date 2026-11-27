@@ -68,7 +68,7 @@ def load_specs(rules_path: Path) -> dict[str, InsnSpec]:
             continue
 
         parts = [p.strip() for p in line.split("|")]
-        if len(parts) != 3:
+        if len(parts) not in {3, 4}:
             raise ValueError(f"Rules line {line_no}: bad rule '{line}'")
 
         head_tokens = parts[0].split(None, 1)
@@ -92,16 +92,23 @@ def load_words(input_path: Path, fmt: str) -> list[int]:
             raise ValueError("Binary word count is odd")
         return [((data[i] << 8) | data[i + 1]) for i in range(0, len(data), 2)]
 
-    # 支持 hex / dat / exdat：提取每行里的 16-bit 十六进制字
+    # 支持 hex / dat / 纯 DAT 行；exdat 里的 native 指令行需要目标汇编器处理
     words: list[int] = []
     for line_no, raw_line in enumerate(input_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = strip_comment(raw_line)
         if not line:
             continue
-        # 匹配形如 "DAT 0x8140" 或 "8140"
-        m = re.search(r"(?:0x)?([0-9A-Fa-f]{1,4})\b", line)
+        # 匹配形如 "DAT 0x8140"、"0x8140" 或 "8140"
+        m = re.fullmatch(r"(?:DAT\s+)?(?:0x)?([0-9A-Fa-f]{1,4})", line, re.IGNORECASE)
         if not m:
-            raise ValueError(f"Input line {line_no}: cannot parse 16-bit word from '{raw_line}'")
+            hint = (
+                " (native instruction lines in exdat are output-only for the target assembler)"
+                if fmt == "exdat"
+                else ""
+            )
+            raise ValueError(
+                f"Input line {line_no}: expected 'DAT 0xXXXX' or a bare hex word{hint}"
+            )
         words.append(int(m.group(1), 16) & 0xFFFF)
     return words
 

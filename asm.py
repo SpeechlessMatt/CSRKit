@@ -26,6 +26,7 @@ class InsnSpec:
     fields: list[FieldSpec]
     exprs: list[str]
     total_bits: int
+    native: bool = False
 
 
 @dataclass
@@ -33,6 +34,8 @@ class WordEntry:
     addr: int
     word: int
     comment: str
+    native_text: str | None = None
+    skip_in_exdat: bool = False
 
 
 def strip_comment(line: str) -> str:
@@ -206,12 +209,26 @@ def load_rules(rules_path: Path) -> tuple[dict[str, InsnSpec], dict[str, int]]:
             preset_symbols[name] = eval_expr(rhs, preset_symbols, f"Rules line {line_no}")
             continue
 
-        # 指令规则：助记符 参数 | 位模板 | 表达式
+        # 指令规则：助记符 参数 | 位模板 | 表达式 [| native]
         parts = [p.strip() for p in line.split("|")]
-        if len(parts) != 3:
+        if len(parts) not in {3, 4}:
             raise ValueError(
-                f"Rules line {line_no}: expected 'MNEM params | bits | exprs', got '{line}'"
+                f"Rules line {line_no}: expected "
+                f"'MNEM params | bits | exprs [| native]', got '{line}'"
             )
+
+        native = False
+        if len(parts) == 4:
+            flag = parts[3].strip().lower()
+            if flag in {"1", "true", "yes", "native"}:
+                native = True
+            elif flag in {"", "0", "false", "no", "dat"}:
+                native = False
+            else:
+                raise ValueError(
+                    f"Rules line {line_no}: invalid native flag '{parts[3]}' "
+                    f"(use native/true or dat/false)"
+                )
 
         head_tokens = parts[0].split(None, 1)
         mnem = head_tokens[0].upper()
@@ -232,6 +249,7 @@ def load_rules(rules_path: Path) -> tuple[dict[str, InsnSpec], dict[str, int]]:
             fields=fields,
             exprs=exprs,
             total_bits=total_bits,
+            native=native,
         )
 
     return specs, preset_symbols
@@ -260,6 +278,15 @@ def pack_field(val: int, spec: FieldSpec, cur_pc: int, ctx_label: str) -> int:
             f"(allowed {min_val}..{max_val})"
         )
     return actual & ((1 << spec.width) - 1)
+
+
+def format_native_operand(value: int, field: FieldSpec) -> str:
+    # exdat 里的原生指令使用解析后的数字操作数，避免依赖源码里的标号
+    if field.kind == "s" and value < 0:
+        return str(value)
+    if field.kind == "rel" or field.width > 8:
+        return f"0x{value & 0xFFFF:04X}"
+    return str(value)
 
 
 def assemble_source(
@@ -332,6 +359,16 @@ def assemble_source(
                 arg, local_env, ctx, cur_pc=cur_pc, local_labels=local_labels
             )
 
+        param_values = [local_env[pname] for pname in spec.params]
+        native_text: str | None = None
+        if spec.native:
+            dynamic_fields = [f for f in spec.fields if f.kind != "lit"]
+            operands = [
+                format_native_operand(value, field)
+                for value, field in zip(param_values, dynamic_fields)
+            ]
+            native_text = spec.mnemonic + (f" {', '.join(operands)}" if operands else "")
+
         expr_iter = iter(spec.exprs)
         acc = 0
         for f in spec.fields:
@@ -360,6 +397,8 @@ def assemble_source(
                     addr=cur_pc + idx,
                     word=w,
                     comment=f"0x{cur_pc + idx:04X}: {src_snippet}{tag}",
+                    native_text=native_text if idx == 0 else None,
+                    skip_in_exdat=spec.native and idx > 0,
                 )
             )
 
@@ -382,14 +421,30 @@ def write_output(entries: list[WordEntry], out_path: Path, fmt: str) -> None:
         content = "\n".join(f"DAT 0x{e.word:04X}" for e in entries) + ("\n" if entries else "")
         out_path.write_text(content, encoding="utf-8")
     elif fmt == "exdat":
-        # 末尾附带地址与源码注释，方便核对机器码
-        content = (
-            "\n".join(f"DAT 0x{e.word:04X}    ; {e.comment}" for e in entries)
-            + ("\n" if entries else "")
-        )
+        # 末尾附带地址与源码注释；标记为 native 的指令直接输出原生助记符
+        rows: list[tuple[str, str]] = []
+        for e in entries:
+            if e.skip_in_exdat:
+                continue
+            if e.native_text is not None:
+                comment = re.sub(r" \[(?:hi16|lo16|w\d+)\]$", "", e.comment)
+                rows.append((e.native_text, comment))
+            else:
+                rows.append((f"DAT 0x{e.word:04X}", e.comment))
+
+        width = max((len(left) for left, _ in rows), default=0)
+        content = "\n".join(f"{left:<{width}}    ; {comment}" for left, comment in rows)
+        content += "\n" if rows else ""
         out_path.write_text(content, encoding="utf-8")
     else:
         raise ValueError(f"Unsupported format: {fmt}")
+
+
+def resolve_format(output_path: Path, fmt: str) -> str:
+    if fmt != "auto":
+        return fmt
+    ext = output_path.suffix.lower().lstrip(".")
+    return ext if ext in {"hex", "bin", "dat", "exdat"} else "hex"
 
 
 def main() -> None:
@@ -406,9 +461,9 @@ def main() -> None:
     parser.add_argument(
         "-f",
         "--format",
-        choices=["hex", "bin", "dat", "exdat"],
-        default="hex",
-        help="Output format (hex, bin, dat or exdat)",
+        choices=["auto", "hex", "bin", "dat", "exdat"],
+        default="auto",
+        help="Output format (auto, hex, bin, dat or exdat); auto uses the output suffix",
     )
     parser.add_argument(
         "-I",
@@ -426,7 +481,7 @@ def main() -> None:
         specs, preset_symbols = load_rules(args.rules)
         source_lines = load_source_lines(args.input, include_dirs)
         entries = assemble_source(source_lines, specs, preset_symbols)
-        write_output(entries, args.output, args.format)
+        write_output(entries, args.output, resolve_format(args.output, args.format))
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         raise SystemExit(1)
