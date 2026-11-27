@@ -302,27 +302,15 @@ DATA data  "[u16][u16]",data
 
 ```text
 .
-├── asm.py
-├── disasm.py
-├── sim.py
-├── example_sim.py
-├── README.md
-├── csr/
-│   └── csr_rules.txt
-└── examples/
-    ├── cz_code/
-    │   ├── czCode1.asm
-    │   ├── czCode2.asm
-    │   └── czCode3.asm
-    ├── guess_number/
-    │   ├── main.asm
-    │   └── lfsr.asm
-    ├── rules/
-    │   ├── rules.txt
-    │   └── rules_help.txt
-    └── test/
-        └── test.asm
+├── asm.py            # 汇编器
+├── disasm.py         # 反汇编器
+├── sim.py            # 通用模拟器核心 + 调试器
+├── example_sim.py    # 示例 ISA 的执行语义
+├── csr/              # 给 CSR 软件用的规则适配
+└── examples/         # 规则文件和示例程序
 ```
+
+具体示例目录会随内容调整，以仓库里的实际结构为准。
 
 ## 已知限制
 
